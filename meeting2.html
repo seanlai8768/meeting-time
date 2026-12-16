@@ -54,15 +54,19 @@
                     <span class="bg-indigo-600 text-white p-1.5 rounded-lg text-sm">📅</span>
                     <span>開會時間協調表</span>
                     <!-- 雲端連線狀態指示燈 -->
-                    <span id="syncStatus" class="text-xs font-medium px-2.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800">
-                        🟢 免設定即時同步中
+                    <span id="syncStatus" class="text-xs font-medium px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-800">
+                        ⏳ 正在同步雲端資料...
                     </span>
                 </h1>
-                <p class="text-xs sm:text-sm text-slate-500 mt-1">點擊下方按鈕切換每個人的空閒時段，所有成員畫面會即時同步更新</p>
+                <p class="text-xs sm:text-sm text-slate-500 mt-1">點擊下方按鈕切換每個人的空閒時段，所有成員畫面會自動同步更新</p>
             </div>
             
             <!-- 操作按鈕群組 -->
             <div class="flex flex-wrap items-center gap-2">
+                <button onclick="fetchCloudData(true)" class="bg-emerald-600 hover:bg-emerald-700 active:scale-95 transition text-white text-sm font-medium px-3.5 py-2 rounded-xl shadow-sm flex items-center gap-1.5">
+                    <span>🔄</span>
+                    刷新同步
+                </button>
                 <button onclick="copySummary()" class="bg-indigo-600 hover:bg-indigo-700 active:scale-95 transition text-white text-sm font-medium px-4 py-2 rounded-xl shadow-sm flex items-center gap-1.5">
                     <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 5H6a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2v-1M8 5a2 2 0 002 2h2a2 2 0 002-2M8 5a2 2 0 012-2h2a2 2 0 012 2m0 0h2a2 2 0 012 2v3m2 4H10m0 0l3-3m-3 3l3 3"></path></svg>
                     複製統計結果
@@ -159,23 +163,16 @@
 
     <!-- 頁尾 -->
     <footer class="max-w-7xl w-full mx-auto px-4 py-4 text-center text-xs text-slate-400">
-        免設定雲端即時同步版 • 支援電腦與手機多人同時操作
+        穩定雲端即時同步版 • 支援 LINE 內建瀏覽器與電腦多人同時操作
     </footer>
 
-    <!-- 引入 Gun.js 免費公共即時同步資料庫 (免申請帳號與網址) -->
-    <script src="https://cdn.jsdelivr.net/npm/gun/gun.js"></script>
     <script>
         // ==========================================
-        // 1. 初始化免設定即時同步資料庫
+        // 1. 初始化穩定免設定雲端同步通道 (使用 ntfy.sh 免費即時通道)
         // ==========================================
-        // 連接公共中繼伺服器，無需任何 API Key 或註冊
-        const gun = Gun([
-            'https://gun-manhattan.herokuapp.com/gun',
-            'https://peer.wallie.io/gun'
-        ]);
-
-        // 使用專屬房間名稱，避免與其他人資料混在一起
-        const roomNode = gun.get('seanlai8768_meeting_time_room_v1');
+        // 專屬頻道名稱（全網唯一，免註冊即可雙向即時推播與讀取歷史快取）
+        const TOPIC_NAME = 'seanlai8768_meeting_schedule_sync_2026_v2';
+        const NTFY_URL = `https://ntfy.sh/${TOPIC_NAME}`;
 
         // ==========================================
         // 2. 成員與時段設定
@@ -205,8 +202,11 @@
         let state = {
             startDate: getDefaultStartDate(),
             dayCount: 5,
-            selections: {}
+            selections: {},
+            updatedAt: 0
         };
+
+        let eventSource = null;
 
         // ==========================================
         // 3. 日期格式化工具
@@ -242,47 +242,146 @@
         }
 
         // ==========================================
-        // 4. 雲端即時監聽與寫入邏輯
+        // 4. 雲端即時監聽與寫入邏輯 (HTTPS + SSE 雙向即時同步)
         // ==========================================
-        function initSync() {
-            // 先初始化畫面
+        function setStatus(type, text) {
+            const badge = document.getElementById('syncStatus');
+            if (!badge) return;
+            if (type === 'ok') {
+                badge.className = 'text-xs font-medium px-2.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800';
+            } else if (type === 'loading') {
+                badge.className = 'text-xs font-medium px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-800';
+            } else {
+                badge.className = 'text-xs font-medium px-2.5 py-0.5 rounded-full bg-rose-100 text-rose-800';
+            }
+            badge.textContent = text;
+        }
+
+        // 從雲端抓取最新狀態（解決剛打開網頁時讀取別人已填資料）
+        async function fetchCloudData(manual = false) {
+            try {
+                if (manual) setStatus('loading', '⏳ 正在同步中...');
+                // poll=1&since=all 會立刻回傳目前儲存在雲端伺服器裡的最新紀錄
+                const res = await fetch(`${NTFY_URL}/json?poll=1&since=all`, {
+                    cache: 'no-store'
+                });
+                if (!res.ok) throw new Error('網路回應異常');
+
+                const text = await res.text();
+                const lines = text.trim().split('\n').filter(Boolean);
+
+                let latestPayload = null;
+                for (const line of lines) {
+                    try {
+                        const msg = JSON.parse(line);
+                        if (msg.event === 'message' && msg.message) {
+                            const parsed = JSON.parse(msg.message);
+                            if (parsed && typeof parsed === 'object' && parsed.selections) {
+                                if (!latestPayload || (parsed.updatedAt || 0) >= (latestPayload.updatedAt || 0)) {
+                                    latestPayload = parsed;
+                                }
+                            }
+                        }
+                    } catch (e) {
+                        // 忽略非 JSON 控制訊息
+                    }
+                }
+
+                if (latestPayload) {
+                    applyRemoteState(latestPayload);
+                }
+
+                setStatus('ok', '🟢 已連線即時同步');
+                if (manual) showToast('已與雲端同步最新進度！');
+            } catch (err) {
+                console.error('讀取雲端資料失敗:', err);
+                setStatus('err', '🔴 同步連線異常，請點刷新');
+            }
+        }
+
+        // 套用雲端資料到畫面
+        function applyRemoteState(data) {
+            if ((data.updatedAt || 0) < state.updatedAt) return;
+            if (data.startDate) state.startDate = data.startDate;
+            if (data.dayCount) state.dayCount = data.dayCount;
+            state.selections = data.selections || {};
+            state.updatedAt = data.updatedAt || Date.now();
+
+            document.getElementById('startDate').value = state.startDate;
+            document.getElementById('dayCount').value = state.dayCount;
+
+            renderTable();
+            updateBestSlots();
+        }
+
+        // 建立即時監聽連線（別人一點選，你的畫面立刻自動跳出來）
+        function startRealtimeListener() {
+            if (eventSource) {
+                eventSource.close();
+            }
+            eventSource = new EventSource(`${NTFY_URL}/sse`);
+            eventSource.onopen = () => {
+                setStatus('ok', '🟢 已連線即時同步');
+            };
+            eventSource.onmessage = (event) => {
+                try {
+                    const msg = JSON.parse(event.data);
+                    if (msg.event === 'message' && msg.message) {
+                        const parsed = JSON.parse(msg.message);
+                        if (parsed && parsed.selections) {
+                            applyRemoteState(parsed);
+                        }
+                    }
+                } catch (e) {
+                    console.error('即時訊息解析錯誤:', e);
+                }
+            };
+            eventSource.onerror = () => {
+                setStatus('loading', '⏳ 重新連線中...');
+            };
+        }
+
+        async function initSync() {
             document.getElementById('startDate').value = state.startDate;
             document.getElementById('dayCount').value = state.dayCount;
             renderMemberLegend();
             renderTable();
             updateBestSlots();
 
-            // 監聽雲端資料變動
-            roomNode.get('payload').on((rawJson) => {
-                if (!rawJson) return;
-                try {
-                    const data = JSON.parse(rawJson);
-                    if (data.startDate) state.startDate = data.startDate;
-                    if (data.dayCount) state.dayCount = data.dayCount;
-                    state.selections = data.selections || {};
-
-                    document.getElementById('startDate').value = state.startDate;
-                    document.getElementById('dayCount').value = state.dayCount;
-
-                    renderTable();
-                    updateBestSlots();
-                } catch (e) {
-                    console.error('解析同步資料失敗:', e);
-                }
-            });
+            // 1. 先抓取雲端上已經有人填好的資料
+            await fetchCloudData(false);
+            // 2. 開啟即時監聽，之後有人點選都會秒同步
+            startRealtimeListener();
+            // 3. 每 15 秒背景自動對時一次，防止手機休眠斷線
+            setInterval(() => fetchCloudData(false), 15000);
         }
 
-        function saveState() {
-            // 立即更新本地畫面，並將最新狀態廣播至雲端
+        async function saveState() {
+            state.updatedAt = Date.now();
+            // 立即更新本地畫面
             renderTable();
             updateBestSlots();
+
             const payload = JSON.stringify({
                 startDate: state.startDate,
                 dayCount: state.dayCount,
                 selections: state.selections,
-                updatedAt: Date.now()
+                updatedAt: state.updatedAt
             });
-            roomNode.get('payload').put(payload);
+
+            try {
+                setStatus('loading', '⏳ 傳送同步中...');
+                const res = await fetch(NTFY_URL, {
+                    method: 'POST',
+                    body: payload
+                });
+                if (!res.ok) throw new Error('上傳失敗');
+                setStatus('ok', '🟢 已連線即時同步');
+            } catch (err) {
+                console.error('儲存至雲端失敗:', err);
+                setStatus('err', '🔴 傳送失敗，請檢查網路');
+                showToast('雲端同步失敗，請按右上角「刷新同步」重試');
+            }
         }
 
         // ==========================================
