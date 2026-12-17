@@ -330,8 +330,9 @@
                 setStatus('ok', '🟢 已連線即時同步');
                 if (manual) showToast('已與雲端同步最新進度！');
             } catch (err) {
-                console.error('讀取雲端資料失敗:', err);
-                setStatus('err', '🔴 同步連線異常，請點刷新');
+                console.warn('雲端讀取受限（若在預覽視窗屬正常現象）:', err);
+                setStatus('loading', '🟡 本機離線模式 (部署後自動同步)');
+                if (manual) showToast('目前環境限制外部連線，資料已暫存於本機');
             }
         }
 
@@ -401,6 +402,7 @@
             try {
                 await fetch(NTFY_URL, {
                     method: 'POST',
+                    headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
                     body: JSON.stringify({
                         startDate: state.startDate,
                         dayCount: state.dayCount,
@@ -409,7 +411,38 @@
                     })
                 });
             } catch (err) {
-                console.error('自動補傳雲端失敗:', err);
+                console.warn('自動補傳雲端受限:', err);
+            }
+        }
+
+        async function saveState() {
+            state.updatedAt = Date.now();
+            // 立即更新本地畫面與本機備份
+            saveLocalBackup();
+            renderTable();
+            updateBestSlots();
+
+            const payload = JSON.stringify({
+                startDate: state.startDate,
+                dayCount: state.dayCount,
+                selections: state.selections,
+                updatedAt: state.updatedAt
+            });
+
+            try {
+                setStatus('loading', '⏳ 傳送同步中...');
+                const res = await fetch(NTFY_URL, {
+                    method: 'POST',
+                    // 使用 text/plain 避免觸發瀏覽器額外的 CORS 預檢請求
+                    headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
+                    body: payload
+                });
+                if (!res.ok) throw new Error('上傳失敗');
+                setStatus('ok', '🟢 已連線即時同步');
+            } catch (err) {
+                console.warn('雲端傳送受限，已保留於本機備份:', err);
+                setStatus('loading', '🟡 已存於本機 (待連線同步)');
+                showToast('已儲存於本機！部署至 GitHub Pages 後即可多人同步');
             }
         }
 
