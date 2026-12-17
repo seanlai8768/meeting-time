@@ -63,6 +63,10 @@
             
             <!-- 操作按鈕群組 -->
             <div class="flex flex-wrap items-center gap-2">
+                <button onclick="copyShareLink()" class="bg-sky-600 hover:bg-sky-700 active:scale-95 transition text-white text-sm font-medium px-3.5 py-2 rounded-xl shadow-sm flex items-center gap-1.5">
+                    <span>🔗</span>
+                    複製進度連結
+                </button>
                 <button onclick="fetchCloudData(true)" class="bg-emerald-600 hover:bg-emerald-700 active:scale-95 transition text-white text-sm font-medium px-3.5 py-2 rounded-xl shadow-sm flex items-center gap-1.5">
                     <span>🔄</span>
                     刷新同步
@@ -197,32 +201,70 @@
         ];
 
         const WEEKDAYS = ['週日', '週一', '週二', '週三', '週四', '週五', '週六'];
+        const LOCAL_BACKUP_KEY = 'meeting_scheduler_backup_v2';
 
-        // 應用程式狀態
         let state = {
-            startDate: getDefaultStartDate(),
+            startDate: '',
             dayCount: 5,
             selections: {},
             updatedAt: 0
         };
 
-        const LOCAL_BACKUP_KEY = 'meeting_schedule_backup_v2';
-
-        // 讀取本機備份（防止 ntfy.sh 免費訊息 12 小時過期後資料消失）
+        // 讀取本機備份
         function loadLocalBackup() {
             try {
                 const raw = localStorage.getItem(LOCAL_BACKUP_KEY);
                 if (raw) {
                     const parsed = JSON.parse(raw);
                     if (parsed && typeof parsed === 'object') {
-                        if (parsed.startDate) state.startDate = parsed.startDate;
-                        if (parsed.dayCount) state.dayCount = parsed.dayCount;
+                        state.startDate = parsed.startDate || getDefaultStartDate();
+                        state.dayCount = parsed.dayCount || 5;
                         state.selections = parsed.selections || {};
                         state.updatedAt = parsed.updatedAt || 0;
+                        return;
                     }
                 }
             } catch (e) {
                 console.error('讀取本機備份失敗:', e);
+            }
+            if (!state.startDate) {
+                state.startDate = getDefaultStartDate();
+            }
+        }
+
+        // 套用雲端資料到畫面（改為安全合併，避免互相覆蓋或卡住）
+        function applyRemoteState(data) {
+            if (!data || typeof data !== 'object') return;
+            if (data.startDate && !state.startDate) state.startDate = data.startDate;
+            if (data.dayCount && !state.dayCount) state.dayCount = data.dayCount;
+
+            const remoteSelections = data.selections || {};
+            let changed = false;
+
+            // 合併所有雲端勾選紀錄，確保誰填的都不會不見
+            Object.keys(remoteSelections).forEach(key => {
+                const remoteList = Array.isArray(remoteSelections[key]) ? remoteSelections[key] : [];
+                const localList = Array.isArray(state.selections[key]) ? state.selections[key] : [];
+                const merged = Array.from(new Set([...localList, ...remoteList]));
+                if (merged.length !== localList.length) {
+                    state.selections[key] = merged;
+                    changed = true;
+                }
+            });
+
+            if (data.updatedAt && data.updatedAt > state.updatedAt) {
+                state.updatedAt = data.updatedAt;
+                if (data.startDate) state.startDate = data.startDate;
+                if (data.dayCount) state.dayCount = data.dayCount;
+                changed = true;
+            }
+
+            if (changed) {
+                document.getElementById('startDate').value = state.startDate;
+                document.getElementById('dayCount').value = state.dayCount;
+                saveLocalBackup();
+                renderTable();
+                updateBestSlots();
             }
         }
 
@@ -336,52 +378,60 @@
             }
         }
 
-        // 套用雲端資料到畫面
-        function applyRemoteState(data) {
-            if ((data.updatedAt || 0) < state.updatedAt) return;
-            if (data.startDate) state.startDate = data.startDate;
-            if (data.dayCount) state.dayCount = data.dayCount;
-            state.selections = data.selections || {};
-            state.updatedAt = data.updatedAt || Date.now();
-
-            document.getElementById('startDate').value = state.startDate;
-            document.getElementById('dayCount').value = state.dayCount;
-
-            saveLocalBackup();
-            renderTable();
-            updateBestSlots();
-        }
-
         // 建立即時監聽連線（別人一點選，你的畫面立刻自動跳出來）
         function startRealtimeListener() {
             if (eventSource) {
                 eventSource.close();
             }
-            eventSource = new EventSource(`${NTFY_URL}/sse`);
-            eventSource.onopen = () => {
-                setStatus('ok', '🟢 已連線即時同步');
-            };
-            eventSource.onmessage = (event) => {
-                try {
-                    const msg = JSON.parse(event.data);
-                    if (msg.event === 'message' && msg.message) {
-                        const parsed = JSON.parse(msg.message);
-                        if (parsed && parsed.selections) {
-                            applyRemoteState(parsed);
+            try {
+                eventSource = new EventSource(`${NTFY_URL}/sse`);
+                eventSource.onopen = () => {
+                    setStatus('ok', '🟢 已連線即時同步');
+                };
+                eventSource.onmessage = (event) => {
+                    try {
+                        const msg = JSON.parse(event.data);
+                        if (msg.event === 'message' && msg.message) {
+                            const parsed = JSON.parse(msg.message);
+                            if (parsed && typeof parsed === 'object' && parsed.selections) {
+                                applyRemoteState(parsed);
+                            }
                         }
+                    } catch (e) {
+                        // 忽略非 JSON 控制訊息
                     }
-                } catch (e) {
-                    console.error('即時訊息解析錯誤:', e);
+                };
+                eventSource.onerror = () => {
+                    setStatus('loading', '🟡 連線重試中...');
+                };
+            } catch (err) {
+                console.warn('建立即時監聽受限:', err);
+            }
+        }
+
+        // 從網址列讀取分享進度（100% 離線可靠同步）
+        function loadFromShareHash() {
+            try {
+                const hash = window.location.hash;
+                if (hash && hash.startsWith('#data=')) {
+                    const encoded = hash.slice(6);
+                    const jsonStr = decodeURIComponent(escape(atob(encoded)));
+                    const parsed = JSON.parse(jsonStr);
+                    if (parsed && typeof parsed === 'object' && parsed.selections) {
+                        applyRemoteState(parsed);
+                        showToast('已載入連結中的開會時間進度！');
+                    }
                 }
-            };
-            eventSource.onerror = () => {
-                setStatus('loading', '⏳ 重新連線中...');
-            };
+            } catch (e) {
+                console.warn('讀取分享連結失敗:', e);
+            }
         }
 
         async function initSync() {
             // 先載入本機備份，確保打開瞬間資料不空白
             loadLocalBackup();
+            // 再檢查網址裡是否帶有別人分享的進度
+            loadFromShareHash();
 
             document.getElementById('startDate').value = state.startDate;
             document.getElementById('dayCount').value = state.dayCount;
@@ -630,6 +680,7 @@
                         break;
                     }
                 }
+                if (!allSelected) break;
             }
 
             for (const d of dates) {
@@ -654,6 +705,33 @@
             state.selections = {};
             saveState();
             showToast('已清空所有時間選擇');
+        };
+
+        // 複製包含目前所有勾選進度的專屬連結（直接貼到 LINE 給同學點，100% 看得到）
+        window.copyShareLink = function() {
+            try {
+                const payload = {
+                    startDate: state.startDate,
+                    dayCount: state.dayCount,
+                    selections: state.selections,
+                    updatedAt: Date.now()
+                };
+                const encoded = btoa(unescape(encodeURIComponent(JSON.stringify(payload))));
+                const baseUrl = window.location.href.split('#')[0];
+                const shareUrl = `${baseUrl}#data=${encoded}`;
+
+                const textArea = document.createElement('textarea');
+                textArea.value = shareUrl;
+                textArea.style.position = 'fixed';
+                textArea.style.left = '-9999px';
+                document.body.appendChild(textArea);
+                textArea.select();
+                document.execCommand('copy');
+                document.body.removeChild(textArea);
+                showToast('已複製進度連結！貼到 LINE 給同學點開就能看到你填的');
+            } catch (err) {
+                showToast('產生連結失敗，請稍後再試');
+            }
         };
 
         window.copySummary = function() {
