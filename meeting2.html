@@ -443,8 +443,15 @@
             await fetchCloudData(false);
             // 2. 開啟即時監聽，之後有人點選都會秒同步
             startRealtimeListener();
-            // 3. 每 15 秒背景自動對時一次，防止手機休眠斷線
-            setInterval(() => fetchCloudData(false), 15000);
+            // 3. 每 3 秒背景自動對時一次，大幅提升同步速度並防止手機休眠斷線
+            setInterval(() => fetchCloudData(false), 3000);
+
+            // 4. 當使用者從 LINE 或其他 App 切回網頁時，立刻強制同步一次
+            document.addEventListener('visibilitychange', () => {
+                if (document.visibilityState === 'visible') {
+                    fetchCloudData(false);
+                }
+            });
         }
 
         // 僅將目前狀態補傳至雲端（不更新 updatedAt）
@@ -465,6 +472,8 @@
             }
         }
 
+        let syncDebounceTimer = null;
+
         async function saveState() {
             state.updatedAt = Date.now();
             // 立即更新本地畫面與本機備份
@@ -472,28 +481,32 @@
             renderTable();
             updateBestSlots();
 
-            const payload = JSON.stringify({
-                startDate: state.startDate,
-                dayCount: state.dayCount,
-                selections: state.selections,
-                updatedAt: state.updatedAt
-            });
-
-            try {
-                setStatus('loading', '⏳ 傳送同步中...');
-                const res = await fetch(NTFY_URL, {
-                    method: 'POST',
-                    // 使用 text/plain 避免觸發瀏覽器額外的 CORS 預檢請求
-                    headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
-                    body: payload
+            // 使用 150ms 防抖合併連續點擊，避免請求塞車導致同步變慢
+            clearTimeout(syncDebounceTimer);
+            syncDebounceTimer = setTimeout(async () => {
+                const payload = JSON.stringify({
+                    startDate: state.startDate,
+                    dayCount: state.dayCount,
+                    selections: state.selections,
+                    updatedAt: state.updatedAt
                 });
-                if (!res.ok) throw new Error('上傳失敗');
-                setStatus('ok', '🟢 已連線即時同步');
-            } catch (err) {
-                console.warn('雲端傳送受限，已保留於本機備份:', err);
-                setStatus('loading', '🟡 已存於本機 (待連線同步)');
-                showToast('已儲存於本機！部署至 GitHub Pages 後即可多人同步');
-            }
+
+                try {
+                    setStatus('loading', '⏳ 傳送同步中...');
+                    const res = await fetch(NTFY_URL, {
+                        method: 'POST',
+                        // 使用 text/plain 避免觸發瀏覽器額外的 CORS 預檢請求
+                        headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
+                        body: payload
+                    });
+                    if (!res.ok) throw new Error('上傳失敗');
+                    setStatus('ok', '🟢 已連線即時同步');
+                } catch (err) {
+                    console.warn('雲端傳送受限，已保留於本機備份:', err);
+                    setStatus('loading', '🟡 已存於本機 (待連線同步)');
+                    showToast('已儲存於本機！部署至 GitHub Pages 後即可多人同步');
+                }
+            }, 150);
         }
 
         // ==========================================
